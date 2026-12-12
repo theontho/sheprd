@@ -15,7 +15,8 @@
 use super::super::Error;
 use crate::usage::Host;
 use bedside_client::{
-    ConnError, Event, EventKind, Info, Listening, ListeningRequest, Subscription, proto,
+    AgentsRequest, ConnError, Event, EventKind, Info, Listening, ListeningRequest, Processes,
+    SortKey, Subscription, proto,
 };
 use std::{
     collections::HashMap,
@@ -161,6 +162,59 @@ impl Link {
         proto::listening::parse(&answer)
             // i18n: data
             .map_err(|_| failed(ConnError::corrupt("listening sockets")))
+    }
+
+    /// The host's top `count` processes by `key`, as [`Self::listening`]
+    /// waits; from a daemon that serves them (`Info::serves_procs`).
+    pub(crate) fn processes(
+        &self,
+        key: SortKey,
+        count: u16,
+        timeout: Duration,
+    ) -> crate::Result<Processes> {
+        let mut frame = Vec::with_capacity(8);
+        proto::procs::encode_request(&mut frame, key, count);
+        let answer = self.ask(&frame, proto::resp::PROCS, timeout)?;
+        proto::procs::parse(&answer)
+            // i18n: data
+            .map_err(|_| failed(ConnError::corrupt("processes")))
+    }
+
+    /// The coding agents' answer (`G`), as JSON text: with each session's
+    /// details when `details`, else only their states and numbers. From a
+    /// daemon that tracks them (`Info::serves_agents`).
+    pub(crate) fn agents(&self, details: bool, timeout: Duration) -> crate::Result<Vec<u8>> {
+        let request = if details {
+            AgentsRequest::new()
+        } else {
+            AgentsRequest::new().without_details()
+        };
+        self.ask(&request.frame(), proto::resp::AGENTS, timeout)
+    }
+
+    /// The running jobs' answer (`J`), as JSON text; from a daemon that
+    /// tracks jobs (`Info::tracks_jobs`).
+    pub(crate) fn jobs(&self, timeout: Duration) -> crate::Result<Vec<u8>> {
+        let mut frame = Vec::with_capacity(16);
+        proto::encode_jobs(&mut frame, 0, 0);
+        self.ask(&frame, proto::resp::JOBS, timeout)
+    }
+
+    /// The active and recently cleared alerts; from a daemon with alert
+    /// rules (`Info::serves_alerts`).
+    pub(crate) fn alerts(&self, timeout: Duration) -> crate::Result<proto::alerts::Alerts> {
+        let mut frame = Vec::with_capacity(5);
+        proto::simple(&mut frame, proto::req::ALERTS);
+        let answer = self.ask(&frame, proto::resp::ALERTS, timeout)?;
+        Ok(proto::alerts::parse(&answer))
+    }
+
+    /// Sends `frame` on the subscription and waits up to `timeout` for its
+    /// answer of type `want`.
+    fn ask(&self, frame: &[u8], want: u8, timeout: Duration) -> crate::Result<Vec<u8>> {
+        self.live()
+            .request_with_timeout(frame, want, Some(timeout))
+            .map_err(failed)
     }
 
     /// The stored history of `names` over `start..end` (Unix seconds) in

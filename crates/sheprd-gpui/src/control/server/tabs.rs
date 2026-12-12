@@ -136,7 +136,7 @@ fn kind(tab: &Tab) -> TabKind {
         Some(Location::Review { .. }) => TabKind::Review,
         Some(Location::Orchestrator { .. }) => TabKind::Orchestrator,
         Some(Location::Code { .. }) => TabKind::Code,
-        Some(Location::Devices) => TabKind::Devices,
+        Some(Location::Devices | Location::SystemMonitor { .. }) => TabKind::Devices,
         Some(Location::DemoJournal) => TabKind::DemoJournal,
         Some(Location::CoreTerminal { .. }) => TabKind::CoreTerminal,
         Some(Location::Machine { .. } | Location::RemoteMachine { .. }) => TabKind::Machine,
@@ -168,6 +168,7 @@ fn location(tab: &Tab) -> Option<String> {
             .join(","),
         Location::Machine { name } => name.to_string(),
         Location::RemoteMachine { endpoint, name } => format!("{endpoint}:{name}"),
+        Location::SystemMonitor { endpoint, .. } => endpoint.clone(),
         Location::Devices | Location::DemoJournal => return None,
     })
 }

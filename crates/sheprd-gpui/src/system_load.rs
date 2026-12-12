@@ -32,6 +32,13 @@ pub(crate) use cadence::set as set_interval;
 pub(crate) use error::Error;
 // A host's load as data, for the layouts that draw it themselves.
 pub(crate) use hosted::host_load;
+// A bedside host's newest sample whole, for its tooltip and monitor.
+#[cfg(feature = "bedside")]
+pub(crate) use bedside::Glance;
+/// No glance without bedside.
+#[cfg(not(feature = "bedside"))]
+#[derive(Debug, PartialEq)]
+pub(crate) enum Glance {}
 
 use crate::{
     Result,
@@ -41,7 +48,7 @@ use crate::{
 };
 pub(crate) use render::{
     CPU_WARN, DISK_WARN, GPU_WARN, MEMORY_WARN, VRAM_WARN, disk_line, gauges, gpu_line, line,
-    severity, storage, tooltip, uptime,
+    severity, storage, tooltip, tooltip_text, uptime,
 };
 // The control socket reads samples too.
 pub(crate) use sample::Sample;
@@ -226,6 +233,15 @@ impl Source {
             return time;
         }
         now_millis()
+    }
+
+    /// A bedside host's newest sample whole; None for any other.
+    fn glance(&self) -> Option<std::sync::Arc<Glance>> {
+        #[cfg(feature = "bedside")]
+        if let Self::Bedside(source) = self {
+            return source.glance().map(std::sync::Arc::new);
+        }
+        None
     }
 
     /// Fills `trend` from the history a bedside daemon gave on connecting.
@@ -468,6 +484,8 @@ pub(crate) struct Taken {
     pub trend: Trend,
     /// How long the worker waits before its next sample.
     pub interval: Option<Duration>,
+    /// The sample whole, from a bedside daemon.
+    pub glance: Option<std::sync::Arc<Glance>>,
 }
 
 fn spawn(host: Host) -> Option<Reader<Taken>> {
@@ -508,6 +526,7 @@ fn run(host: &Host, feed: &Feed<Taken>) {
                     bedside,
                     trend: trend.clone(),
                     interval: Some(interval),
+                    glance: opened.glance(),
                 }
             });
             // A failed remote step leaves the shell unusable; reconnect.
@@ -573,6 +592,8 @@ pub(crate) struct Reading {
     bedside: bool,
     /// How often the host is sampled, as its worker last said.
     interval: Option<Duration>,
+    /// The latest sample whole, from a bedside daemon.
+    glance: Option<std::sync::Arc<Glance>>,
 }
 
 impl Reading {
@@ -608,6 +629,11 @@ impl Reading {
         self.bedside
     }
 
+    /// The latest sample whole, while the host is read through bedside.
+    pub fn glance(&self) -> Option<&std::sync::Arc<Glance>> {
+        self.glance.as_ref()
+    }
+
     /// How often the host is sampled; None until its worker answers.
     pub fn interval(&self) -> Option<Duration> {
         self.interval
@@ -620,6 +646,7 @@ impl Reading {
             Ok(taken) => {
                 let moved = std::mem::replace(&mut self.bedside, taken.bedside) != taken.bedside;
                 self.interval = taken.interval;
+                self.glance.clone_from(&taken.glance);
                 self.trend.clone_from(&taken.trend);
                 self.show(taken.sample) || moved
             }
@@ -714,6 +741,19 @@ impl SystemLoad {
             .or_default()
             .reading
             .apply(&Ok(sample));
+    }
+
+    /// Records `sample` for `host` with its bedside `glance`, as a bedside
+    /// worker's answer; no worker is started for it.
+    #[cfg(all(test, feature = "bedside"))]
+    pub fn record_glance(&mut self, host: Host, sample: Sample, glance: std::sync::Arc<Glance>) {
+        let reading = &mut self.monitors.entry(host).or_default().reading;
+        reading.take(&Ok(Taken {
+            sample,
+            bedside: true,
+            glance: Some(glance),
+            ..Taken::default()
+        }));
     }
 
     /// Samples exactly `hosts` (at most [`HOST_LIMIT`]): starts workers for
