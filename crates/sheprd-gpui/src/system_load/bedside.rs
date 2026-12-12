@@ -25,8 +25,10 @@ mod read;
 pub(crate) mod records;
 
 pub(super) use backfill::Backfill;
-pub(crate) use glance::{Counts, Glance};
+pub(crate) use glance::{Counts, Glance, RECENT};
 pub(super) use link::register;
+#[cfg(test)]
+pub(crate) use link::register_for_tests;
 pub(crate) use link::{Changed, Link, await_link, link};
 
 use super::{Error, STEP_TIMEOUT, Sample, cadence};
@@ -166,6 +168,8 @@ pub(super) struct Bedside {
     last: Option<OwnedSample>,
     /// The counts no sample carries.
     counter: glance::Counter,
+    /// The CPU's recent shares.
+    recent: glance::Recent,
 }
 
 impl Bedside {
@@ -251,6 +255,7 @@ impl Bedside {
             info: shared,
             last: None,
             counter: glance::Counter::default(),
+            recent: glance::Recent::default(),
             link: std::sync::Arc::new(Link::new(info, live, events, channel)),
             host,
             interval,
@@ -270,6 +275,8 @@ impl Bedside {
             let live = subscription.latest_or_wait(Some(wait)).map_err(failed)?;
             self.time = live.time();
             self.last = Some(live.to_owned());
+            self.recent
+                .push(self.last.as_ref().and_then(|last| last.cpu()));
             let sample = self.host.sample(&live, gpu);
             // The events that came with it; a closed connection shows at
             // the next sample.
@@ -291,6 +298,7 @@ impl Bedside {
             info: self.info.clone(),
             sample: self.last.clone()?,
             counts: self.counter.counts,
+            recent: self.recent.shared.clone(),
         })
     }
 
