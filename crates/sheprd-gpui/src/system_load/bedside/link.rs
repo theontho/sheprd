@@ -209,6 +209,14 @@ impl Link {
         Ok(proto::alerts::parse(&answer))
     }
 
+    /// Every sensor reading (`n`), as the daemon's `N` answer; from a
+    /// daemon that reads them (an info `sensors` key).
+    pub(crate) fn sensors(&self, timeout: Duration) -> crate::Result<Vec<u8>> {
+        let mut frame = Vec::with_capacity(5);
+        proto::simple(&mut frame, proto::req::SENSORS);
+        self.ask(&frame, proto::resp::SENSORS, timeout)
+    }
+
     /// Sends `frame` on the subscription and waits up to `timeout` for its
     /// answer of type `want`.
     fn ask(&self, frame: &[u8], want: u8, timeout: Duration) -> crate::Result<Vec<u8>> {
