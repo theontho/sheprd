@@ -1,6 +1,8 @@
 # 선택 기능인 `[features]` 플래그입니다. 설정 > 일반에 나옵니다.
 features-acp-chats = ACP 채팅
 features-acp-chats-description = sheprd-acp 채팅을 네이티브 채팅 보기로 보여 주고, 호스트에 설치된 에이전트와 새 채팅을 엽니다. 끄면 채팅 패인은 터미널로 남고, sheprd-acp나 에이전트를 찾지 않습니다.
+features-bedside = bedside에서 읽기
+features-bedside-description = 이 컴퓨터와 bedside 데몬을 실행하는 SSH 호스트에서 CPU, 메모리, GPU, 디스크, 부하, 가동 시간, 수신 대기 포트를 bedside에서 읽고(`ssh HOST bedside connect --stdio`), 놓친 용량 기록도 채웁니다. 몇 초마다 그곳에서 도구를 실행하지 않습니다. bedside가 없는 호스트는 이전처럼 읽고 10분마다 다시 확인합니다.
 features-chat-diagrams = 채팅 다이어그램
 features-chat-diagrams-description = 채팅의 Mermaid와 Graphviz 코드 블록을 테마에 맞는 다이어그램으로 그리고, 소스로 바꾸는 전환 버튼을 둡니다. 끄면 코드로 보입니다.
 features-mcp = MCP 서버
@@ -39,3 +41,5 @@ features-moonframe-tools = Moonframe 도구
 features-moonframe-tools-description = Moonframe 창에 레이아웃 편집기 버튼, 워크트리 세부 정보 패널 전환 버튼, 채팅 응답 타임라인을 표시합니다.
 features-moonframe-window = Moonframe 창(베타)
 features-moonframe-window-description = Moonframe과 Luau로 구성한 베타 창을 사용합니다. 끄면 기존 창으로 돌아갑니다. 변경 사항은 Sheprd를 다시 시작하면 적용됩니다. macOS에서는 ⌥ Option을 누른 채 Sheprd를 시작하면 다른 창을 한 번 열 수 있습니다.
+features-onboarding-tour = 환영 투어(베타)
+features-onboarding-tour-description = 처음 실행할 때 환영 투어를 보여 주고, 도움말 메뉴와 명령 팔레트에 투어 시작을 더합니다. 끄면 다듬는 동안 투어를 숨깁니다.

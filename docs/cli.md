@@ -371,7 +371,7 @@ not take it either.
 | `ports all` | Every TCP port this computer's user listens on, as the Ports section lists them, whoever started it: bind address, a clear name (a macOS app's name, or what an interpreter runs, such as `vite` or `manage.py runserver`), process, pid, command line, project and working directory, CPU and resident memory, uptime, whether it is paused or a system listener, and the Herdr workspace that started it. Keeps the section's scan running for a minute and waits up to 20 seconds for its first listing. macOS and Linux only (exit 8 elsewhere); exits 4 when nothing listens |
 | `ports stop\|pause PORT` | Ask in the app to stop (SIGTERM, then SIGKILL a few seconds later) or pause (SIGSTOP) the processes listening on `PORT` of this computer. Nothing is signalled until the user confirms there; exits 5 when nothing of yours listens on it, 6 while a dialog is open |
 | `ports resume PORT` | Resume (SIGCONT) the paused processes listening on `PORT` of this computer; exits 5 when none is paused |
-| `usage`, `system` | Plan usage and load of the selected host: CPU, memory, disk, uptime, and its GPU and video memory when it has one and `show_gpu_load` or `show_sidebar_gpu_load` is on |
+| `usage`, `system` | Plan usage and load of the selected host: CPU, memory, disk, uptime, and its GPU and video memory when it has one and `show_gpu_load` or `show_sidebar_gpu_load` is on. `system` adds `Source  bedside` (`"bedside": true` with `--json`) when the host's bedside daemon supplied the reading (`[features] bedside`), and `Every   N s` (`"interval_seconds"`), how often the host is read (`[system_load] interval`) |
 | `capacity [--range 24h\|7d\|30d\|90d]` | Each device's CPU and memory over the range (default `30d`) from the capacity history Sheprd records while it runs, as the Usage section's Machines page shows it: one step every 30 minutes, 4 hours, a day, or 2 days, each its busiest half hour (`null` where nothing was recorded), the range's busy peak, and a verdict (`collecting`, `headroom`, `tight`, `upgrade`) with its reason. Exits 4 when no device has a host to sample |
 | `usage pick` | The agent the tab strip's Agent button would start a chat with now: the one last started or picked, unless its plan is spent or close to its limit and another installed agent's is not, with the reason when it would start another. Lists each installed agent's room (`ample`, `unknown`, `tight`, `spent`) with its use, reset, and when it runs out at its pace, as the status bar last read them; reads nothing itself. Exits 4 when no agent can start (see [Choosing the agent](rich-chat.md#choosing-the-agent)) |
 | `security` | Private vulnerability reports in triage (titles and metadata only, never their descriptions) and open Dependabot alerts of the github.com repositories the window's workspaces hold, most severe first, as the Security section last read them. Exits 4 when there are none |
@@ -1317,6 +1317,19 @@ such as `gh pr diff` for the current branch, lists nothing.
 For a pull request changed another way, the agent runs
 `sheprd chat pr add URL`; the note sent ahead of the first prompt tells it
 so when a `sheprd` command is beside the chat program.
+
+To request a merge through Sheprd without an agent provider's GitHub
+connector, use the `request_pull_request_merge` tool on `sheprd-rail` with
+the PR's GitHub URL, or run this in the chat for the same confirmation.
+
+```sh
+sheprd chat rail add merge-7 --title 'OWNER/REPO#7' \
+  --button 'Merge=merge:https://github.com/OWNER/REPO/pull/7'
+```
+
+A merge button in a chat-specific panel also lists the PR in that chat's
+**Pull requests** so a phone can open it. A successful command means the
+request was shown. Only the person can confirm the merge in Sheprd.
 
 A chat another agent started with `sheprd chat new --prompt` also lists
 each pull request it creates or pushes to in the starting chat's rail, so an
