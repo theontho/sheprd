@@ -5,6 +5,7 @@
 //! day of minute history for the capacity record, in turns.
 use super::super::bedside::Bedside;
 use crate::usage::Host;
+use bedside_client::SortKey;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn hosts() -> Vec<Host> {
@@ -61,6 +62,35 @@ fn bedside_live_link_serves_requests_between_samples() {
         );
         assert!(!peaks.is_empty());
         // Samples go on after the requests.
+        assert!(source.sample(false).unwrap().cpu.is_some());
+    }
+}
+
+/// The System monitor's requests, each answered by every daemon that
+/// serves it: processes (by CPU and by memory) and sensors.
+#[test]
+#[ignore = "needs running bedside daemons"]
+fn bedside_live_link_serves_the_monitors_requests() {
+    let timeout = Duration::from_secs(10);
+    for host in hosts() {
+        let mut source = Bedside::open(&host, false).unwrap();
+        let link = source.link().clone();
+        source.sample(false).unwrap();
+        let info = link.info().clone();
+        if info.serves_procs() {
+            for key in [SortKey::Cpu, SortKey::Mem] {
+                let processes = link.processes(key, 20, timeout).unwrap();
+                eprintln!(
+                    "{host:?}: {} processes by {key:?}",
+                    processes.processes.len()
+                );
+                assert!(!processes.processes.is_empty());
+            }
+        }
+        if info.serves_sensors() {
+            let sensors = link.sensors(256, timeout).unwrap();
+            eprintln!("{host:?}: {} sensors", sensors.readings.len());
+        }
         assert!(source.sample(false).unwrap().cpu.is_some());
     }
 }

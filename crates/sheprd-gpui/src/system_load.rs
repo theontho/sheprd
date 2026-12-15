@@ -17,6 +17,13 @@ mod error;
 mod gpu;
 mod history;
 mod hosted;
+pub(crate) mod hues;
+mod live;
+#[cfg(all(feature = "bedside", test))]
+pub(crate) use live::Hint as LiveHint;
+#[cfg(feature = "bedside")]
+pub(crate) use live::Live;
+pub(crate) use live::publish;
 mod render;
 mod sample;
 mod windows;
@@ -32,6 +39,13 @@ pub(crate) use cadence::set as set_interval;
 pub(crate) use error::Error;
 // A host's load as data, for the layouts that draw it themselves.
 pub(crate) use hosted::host_load;
+// A bedside host's newest sample whole, for its tooltip and monitor.
+#[cfg(feature = "bedside")]
+pub(crate) use bedside::Glance;
+/// No glance without bedside.
+#[cfg(not(feature = "bedside"))]
+#[derive(Debug, PartialEq)]
+pub(crate) enum Glance {}
 
 use crate::{
     Result,
@@ -41,14 +55,14 @@ use crate::{
 };
 pub(crate) use render::{
     CPU_WARN, DISK_WARN, GPU_WARN, MEMORY_WARN, VRAM_WARN, disk_line, gauges, gpu_line, line,
-    severity, storage, tooltip, uptime,
+    severity, storage, tooltip, tooltip_text, uptime,
 };
 // The control socket reads samples too.
 pub(crate) use sample::Sample;
 // Settings' live preview and tests build samples with a GPU or disk.
 pub(crate) use gpu::Gpu;
 pub(crate) use history::HISTORY;
-use history::Trend;
+use history::{ClockedTrend, Trend};
 pub(crate) use sample::{Disk, Memory};
 use sample::{Os, Ticks};
 use sheprd_remote_control::disk::HomeDisk;
@@ -116,6 +130,10 @@ impl Source {
         // missing there rather than the host being unreachable, and it is
         // not asked again for a while.
         #[cfg(feature = "bedside")]
+        if only(host) {
+            return Self::open_bedside_only(host, gpu);
+        }
+        #[cfg(feature = "bedside")]
         if !windows && !Self::demo(host) && bedside::wanted(host, Instant::now()) {
             match bedside::Bedside::open(host, gpu) {
                 Ok(source) => {
@@ -132,6 +150,29 @@ impl Source {
             }
         }
         Self::open_direct(host, windows, gpu)
+    }
+
+    /// `host`'s bedside, and nothing else: a host no window is connected
+    /// to is read only from its daemon, never by commands over SSH, and
+    /// one found without a daemon is asked again when `wanted` says.
+    #[cfg(feature = "bedside")]
+    fn open_bedside_only(host: &Host, gpu: bool) -> Result<Self> {
+        let now = Instant::now();
+        if !bedside::wanted(host, now) {
+            return Err(Error::BedsideUnsupported.into());
+        }
+        match bedside::Bedside::open(host, gpu) {
+            Ok(source) => {
+                bedside::record_found(host);
+                Ok(Self::Bedside(Box::new(source)))
+            }
+            Err(error) => {
+                if !bedside::unreachable(&error) {
+                    bedside::record_missing(host, &error, now);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Whether `host` shows made-up numbers rather than a machine's.
@@ -227,6 +268,15 @@ impl Source {
             return time;
         }
         now_millis()
+    }
+
+    /// A bedside host's newest sample whole; None for any other.
+    fn glance(&self) -> Option<std::sync::Arc<Glance>> {
+        #[cfg(feature = "bedside")]
+        if let Self::Bedside(source) = self {
+            return source.glance().map(std::sync::Arc::new);
+        }
+        None
     }
 
     /// Fills `trend` from the history a bedside daemon gave on connecting.
@@ -428,6 +478,23 @@ static FEEDS: std::sync::LazyLock<host_feed::Pool<Host, Taken>> =
 static GPU: std::sync::LazyLock<Mutex<HashMap<u64, bool>>> =
     std::sync::LazyLock::new(Mutex::default);
 
+/// Each [`SystemLoad`]'s hosts, by its id, and whether it wants each read
+/// only from its bedside ([`SystemLoad::poll_with`]).
+static ONLY: std::sync::LazyLock<Mutex<HashMap<u64, HashMap<Host, bool>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+/// Whether `host` is read only from its bedside: some window wants it so,
+/// and none reads it otherwise.
+#[cfg(feature = "bedside")]
+fn only(host: &Host) -> bool {
+    let wants = ONLY.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut asked = wants
+        .values()
+        .filter_map(|hosts| hosts.get(host))
+        .peekable();
+    asked.peek().is_some() && asked.all(|only| *only)
+}
+
 fn gpu_wanted() -> bool {
     GPU.lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -445,6 +512,8 @@ pub(crate) struct Taken {
     pub trend: Trend,
     /// How long the worker waits before its next sample.
     pub interval: Option<Duration>,
+    /// The sample whole, from a bedside daemon.
+    pub glance: Option<std::sync::Arc<Glance>>,
 }
 
 fn spawn(host: Host) -> Option<Reader<Taken>> {
@@ -459,38 +528,11 @@ fn spawn(host: Host) -> Option<Reader<Taken>> {
     })
 }
 
-/// Keeps a host's sparkline [`Trend`] tagged with the clock that supplied its
-/// timestamps (daemon clock for bedside, local wall clock for direct reads).
-/// Switching clocks resets the trend so clock skew between hosts cannot freeze
-/// the graph.
-#[derive(Default)]
-struct ClockedTrend {
-    trend: Trend,
-    bedside: Option<bool>,
-}
-
-impl ClockedTrend {
-    /// Switches clock domain if needed, returning `true` when the previous
-    /// trend was cleared.
-    fn switch_clock(&mut self, bedside: bool) -> bool {
-        if self
-            .bedside
-            .replace(bedside)
-            .is_some_and(|was| was != bedside)
-        {
-            self.trend = Trend::default();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn record(&mut self, source: &mut Source, sample: &Sample) -> Trend {
-        self.switch_clock(source.is_bedside());
-        source.backfill(&mut self.trend);
-        self.trend.record(source.time(), sample);
-        self.trend.clone()
-    }
+fn record_trend(clocked: &mut ClockedTrend, source: &mut Source, sample: &Sample) -> Trend {
+    clocked.switch_clock(source.is_bedside());
+    source.backfill(&mut clocked.trend);
+    clocked.trend.record(source.time(), sample);
+    clocked.trend.clone()
 }
 
 fn run(host: &Host, feed: &Feed<Taken>) {
@@ -527,21 +569,27 @@ fn run(host: &Host, feed: &Feed<Taken>) {
             };
             match opened.sample_until(gpu, &stop) {
                 Ok(sample) => {
-                    let recorded = trend.record(&mut opened, &sample);
+                    let recorded = record_trend(&mut trend, &mut opened, &sample);
+                    let glance = opened.glance();
                     source = Some(opened);
                     Ok(Taken {
                         sample,
                         bedside,
                         trend: recorded,
                         interval: Some(interval),
+                        glance,
                     })
                 }
                 Err(error) => {
                     #[cfg(feature = "bedside")]
                     if bedside && !feed.stopped() && bedside::enabled() {
-                        // Drop the dead bedside link before opening direct reads
-                        // so other features stop using the failed subscription.
+                        // Drop the dead bedside link before falling back so
+                        // other features stop using the failed subscription.
                         drop(opened);
+                        if only(host) {
+                            bedside::record_failure(host, &error, Instant::now());
+                            return Err(error);
+                        }
                         return fallback_after_bedside_failure(
                             host,
                             error,
@@ -590,12 +638,13 @@ fn fallback_after_bedside_failure(
     let interval = cadence::interval(cadence::setting(), None);
     let sample = direct.sample(gpu);
     let result = sample.map(|sample| {
-        let recorded = trend.record(&mut direct, &sample);
+        let recorded = record_trend(trend, &mut direct, &sample);
         Taken {
             sample,
             bedside: false,
             trend: recorded,
             interval: Some(interval),
+            glance: None,
         }
     });
     if result.is_ok() || matches!(direct, Source::Local { .. }) {
@@ -616,12 +665,12 @@ fn wait_after(result: &Result<Taken>) -> Duration {
 
 /// Moves `host`'s open source to or from its bedside daemon when
 /// `[features] bedside` was turned off or on, when an SSH host's shared
-/// master generation changed, or when a host found without one is due to be
-/// asked again. A host still without one keeps its source, so its CPU
-/// counters and shell carry on.
+/// master generation changed, when a host becomes bedside-only (dropping any
+/// direct shell probes), or when a host found without bedside is due to be
+/// asked again.
 #[cfg(feature = "bedside")]
 fn reconsider(host: &Host, source: &mut Option<Source>, now: Instant, gpu: bool) {
-    reconsider_with(host, source, now, gpu, bedside::enabled());
+    reconsider_with(host, source, now, gpu, bedside::enabled(), only(host));
 }
 
 #[cfg(feature = "bedside")]
@@ -631,9 +680,15 @@ fn reconsider_with(
     now: Instant,
     gpu: bool,
     enabled: bool,
+    bedside_only: bool,
 ) {
     match source {
         Some(Source::Bedside(bedside)) if !enabled || bedside.stale_ssh(host) => {
+            *source = None;
+        }
+        Some(Source::Local { .. } | Source::Remote { .. } | Source::Windows { .. })
+            if bedside_only =>
+        {
             *source = None;
         }
         Some(Source::Local { .. } | Source::Remote { .. })
@@ -653,7 +708,7 @@ fn reconsider_with(
 
 /// One host's samples: the latest, and recent CPU and GPU usage for
 /// sparklines.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Reading {
     latest: Option<Sample>,
     /// Recent CPU and GPU usage.
@@ -664,6 +719,8 @@ pub(crate) struct Reading {
     bedside: bool,
     /// How often the host is sampled, as its worker last said.
     interval: Option<Duration>,
+    /// The latest sample whole, from a bedside daemon.
+    glance: Option<std::sync::Arc<Glance>>,
 }
 
 impl Reading {
@@ -699,6 +756,12 @@ impl Reading {
         self.bedside
     }
 
+    /// The latest sample whole, while the host is read through bedside.
+    #[cfg(feature = "bedside")]
+    pub fn glance(&self) -> Option<&std::sync::Arc<Glance>> {
+        self.glance.as_ref()
+    }
+
     /// How often the host is sampled; None until its worker answers.
     pub fn interval(&self) -> Option<Duration> {
         self.interval
@@ -711,6 +774,7 @@ impl Reading {
             Ok(taken) => {
                 let moved = std::mem::replace(&mut self.bedside, taken.bedside) != taken.bedside;
                 self.interval = taken.interval;
+                self.glance.clone_from(&taken.glance);
                 self.trend.clone_from(&taken.trend);
                 self.show(taken.sample) || moved
             }
@@ -758,6 +822,9 @@ struct Monitor {
     /// None once its thread could not start.
     worker: Option<Reader<Taken>>,
     reading: Reading,
+    /// Read only from its bedside: shown once it has a sample, so a host
+    /// without one shows nothing, as before.
+    only: bool,
 }
 
 /// Every sampled host's reading, keyed by host.
@@ -788,12 +855,18 @@ impl Drop for SystemLoad {
         GPU.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.id);
+        ONLY.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
     }
 }
 
 impl SystemLoad {
     pub fn get(&self, host: &Host) -> Option<&Reading> {
-        self.monitors.get(host).map(|monitor| &monitor.reading)
+        self.monitors
+            .get(host)
+            .filter(|monitor| !monitor.only || monitor.reading.latest().is_some())
+            .map(|monitor| &monitor.reading)
     }
 
     /// Records `sample` for `host` as if its worker had answered; no worker
@@ -805,6 +878,19 @@ impl SystemLoad {
             .or_default()
             .reading
             .apply(&Ok(sample));
+    }
+
+    /// Records `sample` for `host` with its bedside `glance`, as a bedside
+    /// worker's answer; no worker is started for it.
+    #[cfg(all(test, feature = "bedside"))]
+    pub fn record_glance(&mut self, host: Host, sample: Sample, glance: std::sync::Arc<Glance>) {
+        let reading = &mut self.monitors.entry(host).or_default().reading;
+        reading.take(&Ok(Taken {
+            sample,
+            bedside: true,
+            glance: Some(glance),
+            ..Taken::default()
+        }));
     }
 
     /// Samples exactly `hosts` (at most [`HOST_LIMIT`]): starts workers for
@@ -819,7 +905,39 @@ impl SystemLoad {
     /// added, dropped, answering for the first time, or starting or ending
     /// a failure is reported at once.
     pub fn poll(&mut self, hosts: impl IntoIterator<Item = Host>, gpu: bool) -> bool {
-        self.poll_at(hosts, gpu, Instant::now())
+        self.poll_with(hosts, Vec::new(), gpu)
+    }
+
+    /// [`Self::poll`], and `only` too, read only from their bedside
+    /// daemons; one without is not shown.
+    pub fn poll_with(
+        &mut self,
+        hosts: impl IntoIterator<Item = Host>,
+        only: Vec<Host>,
+        gpu: bool,
+    ) -> bool {
+        let hosts: Vec<Host> = hosts.into_iter().collect();
+        let only: Vec<Host> = only
+            .into_iter()
+            .filter(|host| !hosts.contains(host))
+            .collect();
+        ONLY.lock().unwrap_or_else(PoisonError::into_inner).insert(
+            self.id,
+            hosts
+                .iter()
+                .map(|host| (host.clone(), false))
+                .chain(only.iter().map(|host| (host.clone(), true)))
+                .collect(),
+        );
+        let changed = self.poll_at(
+            hosts.into_iter().chain(only.iter().cloned()),
+            gpu,
+            Instant::now(),
+        );
+        for (host, monitor) in &mut self.monitors {
+            monitor.only = only.contains(host);
+        }
+        changed
     }
 
     fn poll_at(&mut self, hosts: impl IntoIterator<Item = Host>, gpu: bool, now: Instant) -> bool {
@@ -836,6 +954,7 @@ impl SystemLoad {
                 .or_insert_with_key(|host| Monitor {
                     worker: spawn(host.clone()),
                     reading: Reading::default(),
+                    only: false,
                 });
         }
         for monitor in self.monitors.values_mut() {

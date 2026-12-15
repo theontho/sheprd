@@ -3,7 +3,7 @@
 //! video memory meter on a line of their own, two small gauges after a
 //! compact host's name, and the details in a tooltip.
 
-use super::{HISTORY, Reading, sample::Memory};
+use super::{HISTORY, Reading, hues, sample::Memory};
 use crate::{
     config::{Theme, status_bar::Detail},
     i18n::fl,
@@ -33,7 +33,7 @@ const CRITICAL: f32 = 90.;
 impl SheprdWindow {
     /// The selected host's load; nothing while hidden or before the host's
     /// first answer.
-    pub(crate) fn render_system_load(&self) -> Option<impl IntoElement> {
+    pub(crate) fn render_system_load(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.config.show_system_load {
             return None;
         }
@@ -51,6 +51,7 @@ impl SheprdWindow {
             .items_center()
             .px(px(6.))
             .h_full()
+            .map(|item| opens_monitor(item, cx))
             .tooltip(tooltip(reading, &host, theme));
         if reading.latest().is_none() {
             // A host that never answered says so; one still starting shows nothing.
@@ -73,7 +74,7 @@ impl SheprdWindow {
 
     /// The selected host's GPU, when `show_gpu_load` is on and the host has
     /// a card that reports its usage.
-    pub(crate) fn render_gpu_load(&self) -> Option<impl IntoElement> {
+    pub(crate) fn render_gpu_load(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.config.show_gpu_load {
             return None;
         }
@@ -92,6 +93,7 @@ impl SheprdWindow {
                 .items_center()
                 .px(px(6.))
                 .h_full()
+                .map(|item| opens_monitor(item, cx))
                 .tooltip(tooltip(reading, &host, theme))
                 .child(line),
         )
@@ -99,7 +101,7 @@ impl SheprdWindow {
 
     /// The selected host's home disk space, when `show_disk_space` is on and
     /// the host reports its volume.
-    pub(crate) fn render_disk_space(&self) -> Option<impl IntoElement> {
+    pub(crate) fn render_disk_space(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.config.show_disk_space {
             return None;
         }
@@ -118,27 +120,73 @@ impl SheprdWindow {
                 .items_center()
                 .px(px(6.))
                 .h_full()
+                .map(|item| opens_monitor(item, cx))
                 .tooltip(tooltip(reading, &host, theme))
                 .child(line),
         )
     }
 }
 
-/// A tooltip naming the host, its cores, load, memory in gigabytes, and GPU.
-pub(crate) fn tooltip(
-    reading: &Reading,
-    host: &Host,
-    theme: &Theme,
-) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let text = SharedString::from(details(reading, host));
-    let (foreground, surface) = (theme.foreground, theme.surface);
-    move |_, cx| {
-        cx.new(|_| crate::usage::Hint {
-            text: text.clone(),
-            foreground,
-            surface,
-        })
-        .into()
+/// A status bar item a click on opens the selected device's System
+/// monitor.
+fn opens_monitor(item: Stateful<Div>, cx: &mut Context<SheprdWindow>) -> Stateful<Div> {
+    item.cursor_pointer()
+        .hover(|style| style.opacity(0.85))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.open_selected_system_monitor(window, cx);
+        }))
+}
+
+/// What builds a load item's tooltip when it shows.
+pub(crate) type Tooltip = Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>;
+
+/// A tooltip naming the host, its cores, load, memory in gigabytes, and GPU;
+/// for a bedside host, everything its daemon reports at a glance.
+pub(crate) fn tooltip(reading: &Reading, host: &Host, theme: &Theme) -> Tooltip {
+    #[cfg(feature = "bedside")]
+    if let Some(glance) = reading.glance() {
+        return Box::new(crate::system_monitor::Tip::tooltip(
+            host.clone(),
+            host_name(host),
+            glance.clone(),
+            theme,
+            reading.error().map(str::to_owned),
+        ));
+    }
+    // Made when the tooltip shows, from the newest reading the window
+    // published, and following the newer ones while open (`live`).
+    let _ = reading;
+    let (host, theme) = (host.clone(), theme.clone());
+    Box::new(move |_, cx| {
+        cx.new(|cx| super::live::Hint::new(host.clone(), &theme, cx))
+            .into()
+    })
+}
+
+/// A host's load as tooltip text, for a layout whose tooltips are text:
+/// everything at a glance for a bedside host, else [`details`].
+pub(crate) fn tooltip_text(reading: &Reading, host: &Host) -> String {
+    #[cfg(feature = "bedside")]
+    if let Some(glance) = reading.glance() {
+        return crate::system_monitor::summary_text(&host_name(host), glance);
+    }
+    details(reading, host)
+}
+
+/// What the tooltip calls a host.
+fn host_name(host: &Host) -> String {
+    match host {
+        Host::Local => fl!("system-load-this-machine"),
+        Host::Demo => fl!("system-load-demo"),
+        Host::Ssh(target) => target.clone(),
+        Host::Wsl(distro) => fl!("system-load-wsl", distro = distro.as_str()),
+        #[cfg(feature = "azure")]
+        Host::Azure { id, .. } => match crate::azure::machine::Machine::parse(id) {
+            crate::azure::machine::Machine::Vm(name) => {
+                fl!("system-load-azure-vm", name = name.to_string())
+            }
+            crate::azure::machine::Machine::Sandbox(_) => fl!("system-load-azure-sandbox"),
+        },
     }
 }
 
@@ -169,7 +217,7 @@ pub(crate) fn line(reading: &Reading, theme: &Theme, glyph: Option<f32>, detail:
         .gap(px(ITEM_GAP))
         .child(label(fl!("system-load-cpu")))
         .when(graphs, |cpu| {
-            cpu.child(sparkline(reading.history(), CPU_WARN, theme))
+            cpu.child(sparkline(reading.history(), CPU_WARN, hues::CPU, theme))
         });
     if let Some(value) = sample.cpu {
         cpu = cpu.child(share(value, CPU_WARN, stale, theme, glyph));
@@ -182,7 +230,9 @@ pub(crate) fn line(reading: &Reading, theme: &Theme, glyph: Option<f32>, detail:
             .items_center()
             .gap(px(ITEM_GAP))
             .child(wide(fl!("system-load-memory")))
-            .when(graphs, |row| row.child(meter(memory, MEMORY_WARN, theme)))
+            .when(graphs, |row| {
+                row.child(meter(memory, MEMORY_WARN, hues::MEMORY, theme))
+            })
             .child(share(memory.percent(), MEMORY_WARN, stale, theme, glyph))
     });
     div()
@@ -214,7 +264,7 @@ pub(crate) fn gpu_line(
             .gap(px(ITEM_GAP))
             .child(label(fl!("system-load-gpu")))
             .when(graphs, |row| {
-                row.child(sparkline(reading.gpu_history(), GPU_WARN, theme))
+                row.child(sparkline(reading.gpu_history(), GPU_WARN, hues::GPU, theme))
             })
             .child(share(busy, GPU_WARN, stale, theme, glyph))
     };
@@ -239,7 +289,9 @@ pub(crate) fn gpu_line(
                 }
                 None => label(fl!("system-load-video-memory")),
             })
-            .when(graphs, |row| row.child(meter(memory, VRAM_WARN, theme)))
+            .when(graphs, |row| {
+                row.child(meter(memory, VRAM_WARN, hues::GPU, theme))
+            })
             .child(share(memory.percent(), VRAM_WARN, stale, theme, glyph))
     });
     if busy.is_none() && memory.is_none() {
@@ -285,7 +337,7 @@ pub(crate) fn disk_line(
                     .gap(px(ITEM_GAP))
                     .child(label(fl!("system-load-disk")))
                     .when(graphs, |row| {
-                        row.child(percent_meter(used, DISK_WARN, theme))
+                        row.child(percent_meter(used, DISK_WARN, hues::DISKS, theme))
                     })
                     .child(share(used, DISK_WARN, stale, theme, glyph)),
             )
@@ -334,13 +386,19 @@ pub(crate) fn gauges(
         return (width, div().w(px(width)).flex_none());
     };
     let stale = reading.error().is_some();
-    let item = |value: f32, warn: f32| {
+    let item = |value: f32, warn: f32, hue: usize| {
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(2.))
-            .child(gauge(value, warn, height, theme))
+            .child(gauge(
+                value,
+                warn,
+                hues::of(theme, hue, 0, 0),
+                height,
+                theme,
+            ))
             .child(share(value, warn, stale, theme, Some(glyph)))
     };
     let mut row = div()
@@ -352,16 +410,20 @@ pub(crate) fn gauges(
         .items_center()
         .gap(px(ITEM_GAP));
     if let Some(cpu) = sample.cpu.filter(|_| load) {
-        row = row.child(item(cpu, CPU_WARN));
+        row = row.child(item(cpu, CPU_WARN, hues::CPU));
     }
     if let Some(memory) = sample.memory.filter(|_| load) {
-        row = row.child(item(memory.percent(), MEMORY_WARN));
+        row = row.child(item(memory.percent(), MEMORY_WARN, hues::MEMORY));
     }
     if let Some(busy) = busy {
-        row = row.child(item(busy, GPU_WARN).debug_selector(|| "system-load-gpu-gauge".into()));
+        row = row.child(
+            item(busy, GPU_WARN, hues::GPU).debug_selector(|| "system-load-gpu-gauge".into()),
+        );
     }
     if let Some(used) = disk_used {
-        row = row.child(item(used, DISK_WARN).debug_selector(|| "system-load-disk-gauge".into()));
+        row = row.child(
+            item(used, DISK_WARN, hues::DISKS).debug_selector(|| "system-load-disk-gauge".into()),
+        );
     }
     (width, row)
 }
@@ -392,8 +454,15 @@ pub(crate) fn severity(value: f32, warn: f32, theme: &Theme, normal: u32) -> u32
     }
 }
 
-/// Oldest on the left; empty slots wait on the left until history fills.
-fn sparkline(history: impl ExactSizeIterator<Item = f32>, warn: f32, theme: &Theme) -> Div {
+/// Oldest on the left; empty slots wait on the left until history fills;
+/// in `hue`'s colour ([`hues`]) below `warn`.
+fn sparkline(
+    history: impl ExactSizeIterator<Item = f32>,
+    warn: f32,
+    hue: usize,
+    theme: &Theme,
+) -> Div {
+    let normal = hues::of(theme, hue, 0, 0);
     let empty = HISTORY.saturating_sub(history.len());
     let bars = std::iter::repeat_n(None, empty)
         .chain(history.map(Some))
@@ -402,7 +471,7 @@ fn sparkline(history: impl ExactSizeIterator<Item = f32>, warn: f32, theme: &The
             match value {
                 Some(value) => bar
                     .h(px((GRAPH_HEIGHT * value / 100.).max(1.)))
-                    .bg(rgb(severity(value, warn, theme, theme.muted))),
+                    .bg(rgb(severity(value, warn, theme, normal))),
                 None => bar.h(px(1.)).bg(rgb(theme.active)),
             }
         });
@@ -415,11 +484,12 @@ fn sparkline(history: impl ExactSizeIterator<Item = f32>, warn: f32, theme: &The
         .children(bars)
 }
 
-fn meter(memory: Memory, warn: f32, theme: &Theme) -> Div {
-    percent_meter(memory.percent(), warn, theme)
+fn meter(memory: Memory, warn: f32, hue: usize, theme: &Theme) -> Div {
+    percent_meter(memory.percent(), warn, hue, theme)
 }
 
-fn percent_meter(used: f32, warn: f32, theme: &Theme) -> Div {
+/// In `hue`'s colour ([`hues`]) below `warn`.
+fn percent_meter(used: f32, warn: f32, hue: usize, theme: &Theme) -> Div {
     div()
         .w(px(METER_WIDTH))
         .h(px(5.))
@@ -432,12 +502,12 @@ fn percent_meter(used: f32, warn: f32, theme: &Theme) -> Div {
                 .h_full()
                 .w(px(METER_WIDTH * used.clamp(0., 100.) / 100.))
                 .rounded_full()
-                .bg(rgb(severity(used, warn, theme, theme.muted))),
+                .bg(rgb(severity(used, warn, theme, hues::of(theme, hue, 0, 0)))),
         )
 }
 
-/// A meter standing up, filling from the bottom.
-fn gauge(value: f32, warn: f32, height: f32, theme: &Theme) -> Div {
+/// A meter standing up, filling from the bottom, `normal` below `warn`.
+fn gauge(value: f32, warn: f32, normal: u32, height: f32, theme: &Theme) -> Div {
     div()
         .w(px(GAUGE_WIDTH))
         .h(px(height))
@@ -452,24 +522,12 @@ fn gauge(value: f32, warn: f32, height: f32, theme: &Theme) -> Div {
             div()
                 .w_full()
                 .h(px((height * value / 100.).max(1.)))
-                .bg(rgb(severity(value, warn, theme, theme.muted))),
+                .bg(rgb(severity(value, warn, theme, normal))),
         )
 }
 
 pub(super) fn details(reading: &Reading, host: &Host) -> String {
-    let mut lines = vec![match host {
-        Host::Local => fl!("system-load-this-machine"),
-        Host::Demo => fl!("system-load-demo"),
-        Host::Ssh(target) => target.clone(),
-        Host::Wsl(distro) => fl!("system-load-wsl", distro = distro.as_str()),
-        #[cfg(feature = "azure")]
-        Host::Azure { id, .. } => match crate::azure::machine::Machine::parse(id) {
-            crate::azure::machine::Machine::Vm(name) => {
-                fl!("system-load-azure-vm", name = name.to_string())
-            }
-            crate::azure::machine::Machine::Sandbox(_) => fl!("system-load-azure-sandbox"),
-        },
-    }];
+    let mut lines = vec![host_name(host)];
     if let Some(sample) = reading.latest() {
         let percent = |value: f32| format!("{value:.0}");
         let cores = sample.cores.unwrap_or_default();
@@ -527,6 +585,9 @@ pub(super) fn details(reading: &Reading, host: &Host) -> String {
         }
         if let Some(seconds) = sample.uptime {
             lines.push(fl!("system-load-tooltip-up", uptime = uptime(seconds)));
+        }
+        if reading.bedside() {
+            lines.push(fl!("system-load-tooltip-bedside"));
         }
     }
     if let Some(error) = reading.error() {

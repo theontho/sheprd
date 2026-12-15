@@ -14,7 +14,10 @@
 
 use super::super::Error;
 use crate::usage::Host;
-use bedside_client::{ConnError, Drained, Event, EventKind, Info, Listening, Subscription};
+use bedside_client::{
+    ConnError, Drained, Event, EventKind, Info, Listening, Processes, SortKey, Subscription, Timed,
+    proto,
+};
 use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
@@ -292,6 +295,39 @@ impl Link {
         })
     }
 
+    /// The host's top `count` processes by `key`, as [`Self::listening`]
+    /// waits; from a daemon that serves them (`Info::serves_procs`).
+    pub(crate) fn processes(
+        &self,
+        key: SortKey,
+        count: u16,
+        timeout: Duration,
+    ) -> crate::Result<Processes> {
+        self.ask(timeout, |live| live.processes_report(key, count))
+    }
+
+    /// The sensor readings (`n`), at most `max` of them, in the daemon's
+    /// order; from a daemon that reads them (an info `sensors` key).
+    pub(crate) fn sensors(
+        &self,
+        max: usize,
+        timeout: Duration,
+    ) -> crate::Result<proto::sensors::Sensors> {
+        self.ask(timeout, |live| live.sensors_at_most(max))
+    }
+
+    /// `request` on the subscription, with total wait — lock acquisition plus
+    /// network I/O — bounded by `timeout`.
+    fn ask<T>(
+        &self,
+        timeout: Duration,
+        request: impl FnOnce(&mut Timed<'_>) -> Result<T, ConnError>,
+    ) -> crate::Result<T> {
+        self.request_with(timeout, |sub, left| {
+            request(&mut sub.with_timeout(Some(left)))
+        })
+    }
+
     /// The stored history of `names` over `start..end` (Unix seconds) in
     /// buckets of `step` seconds, with total wait bounded by `timeout`.
     pub(crate) fn history(
@@ -328,6 +364,13 @@ pub(crate) fn active_links() -> Vec<(Host, Weak<Link>)> {
         .iter()
         .map(|(host, link)| (host.clone(), link.clone()))
         .collect()
+}
+
+/// [`register`], for tests elsewhere that stand a fake daemon in for a
+/// host's.
+#[cfg(test)]
+pub(crate) fn register_for_tests(host: &Host, link: &Arc<Link>) {
+    register(host, link);
 }
 
 /// Wakes callers of [`await_link`]: `host` was found without bedside.

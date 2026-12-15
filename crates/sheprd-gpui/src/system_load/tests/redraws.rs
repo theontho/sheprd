@@ -30,6 +30,7 @@ fn hosts(count: usize) -> (SystemLoad, Vec<Host>, Vec<Arc<Feed<Taken>>>) {
             Monitor {
                 worker,
                 reading: Reading::default(),
+                only: false,
             },
         );
         hosts.push(host);
@@ -46,6 +47,7 @@ fn sample(cpu: f32) -> crate::Result<Taken> {
         bedside: false,
         trend: super::super::history::Trend::default(),
         interval: Some(cadence::DEFAULT),
+        glance: None,
     })
 }
 

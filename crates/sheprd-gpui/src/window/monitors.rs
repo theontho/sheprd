@@ -62,6 +62,7 @@ impl SheprdWindow {
             && !self.config.gpu_sampled()
             && !self.config.disk_shown()
             && !self.devices_overview_open()
+            && !self.system_monitor_open()
             && !self.overview_shown()
             && !self.dispatch_sampling()
             && !self.orchestrator_sampling
@@ -69,7 +70,35 @@ impl SheprdWindow {
             return self.system_load.poll(Vec::new(), false);
         }
         let hosts = self.connected_hosts(crate::usage::Host::load_of);
-        self.system_load.poll(hosts, self.config.gpu_sampled())
+        let only = self.bedside_only_hosts();
+        self.system_load
+            .poll_with(hosts, only, self.config.gpu_sampled())
+    }
+
+    /// The SSH hosts no window is connected to, read only from their
+    /// bedside daemons while `[features] bedside` is on, so their load shows
+    /// without connecting to them first. A host without bedside is not
+    /// dialled for anything else and shows nothing, as before; a cloud
+    /// machine is never woken.
+    pub(crate) fn bedside_only_hosts(&self) -> Vec<crate::usage::Host> {
+        #[cfg(feature = "bedside")]
+        if self.config.features.bedside {
+            return self
+                .endpoints
+                .iter()
+                .enumerate()
+                .filter(|(index, endpoint)| {
+                    endpoint.active()
+                        && matches!(
+                            endpoint.connection.target,
+                            sheprd_client::ConnectTarget::Ssh { .. }
+                        )
+                        && !self.endpoint_online(*index)
+                })
+                .filter_map(|(_, endpoint)| crate::usage::Host::of(&endpoint.connection.target))
+                .collect();
+        }
+        Vec::new()
     }
 
     /// Listening ports are scanned on the same hosts as CPU and memory.

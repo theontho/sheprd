@@ -19,16 +19,20 @@
 //! requests on the same subscription, finding it by host (`link`).
 
 mod backfill;
+mod glance;
 mod link;
 mod read;
 
 pub(super) use backfill::Backfill;
+pub(crate) use glance::Glance;
 pub(super) use link::register;
+#[cfg(test)]
+pub(crate) use link::register_for_tests;
 pub(crate) use link::{Changed, Link, active_links, await_link, link};
 
 use super::{Error, STEP_TIMEOUT, Sample, cadence};
 use crate::{Result, usage::Host};
-use bedside_client::{Addr, Client, ConnError, Failure, Subscription, proto};
+use bedside_client::{Addr, Client, ConnError, Failure, Info, OwnedSample, Subscription, proto};
 use read::Described;
 use std::{
     collections::HashMap,
@@ -237,6 +241,12 @@ pub(super) struct Bedside {
     /// The shared SSH connection generation when this link opened, so a
     /// master retirement/reconnect invalidates and reopens it.
     ssh_generation: Option<u64>,
+    /// The daemon's info, shared with every glance.
+    info: std::sync::Arc<Info>,
+    /// The newest sample read, whole.
+    last: Option<OwnedSample>,
+    /// The CPU's recent shares.
+    recent: glance::Recent,
 }
 
 impl Bedside {
@@ -301,7 +311,11 @@ impl Bedside {
         let backfill = Backfill::query(&mut client, host.usage_series(), gpu, now);
         let interval = info.interval_duration().unwrap_or(cadence::BEDSIDE_DEFAULT);
         let (live, events) = subscribe(client, info.serves_events())?;
+        let shared = std::sync::Arc::new(info.clone());
         Ok(Self {
+            info: shared,
+            last: None,
+            recent: glance::Recent::default(),
             link: std::sync::Arc::new(Link::new(info, live, events, channel)),
             host,
             interval,
@@ -338,7 +352,7 @@ impl Bedside {
     /// As [`Self::sample`], stopping early once `stop()` returns true.
     pub(super) fn sample_until(&mut self, gpu: bool, stop: &dyn Fn() -> bool) -> Result<Sample> {
         let deadline = Instant::now() + sample_wait(self.interval);
-        loop {
+        let sample = loop {
             if stop() {
                 return Err(failed(ConnError::Closed));
             }
@@ -358,6 +372,9 @@ impl Bedside {
             match subscription.latest_or_wait(Some(slice)) {
                 Ok(live) => {
                     self.time = live.time();
+                    self.last = Some(live.to_owned());
+                    self.recent
+                        .push(self.last.as_ref().and_then(|last| last.cpu()));
                     let sample = self.host.sample(&live, gpu);
                     // The events that came with it; a closed connection shows at
                     // the next sample.
@@ -366,7 +383,7 @@ impl Bedside {
                     {
                         self.link.record_drained(drained);
                     }
-                    return Ok(sample);
+                    break sample;
                 }
                 Err(ConnError::Timeout) => {
                     if self.link.has_events()
@@ -380,7 +397,18 @@ impl Bedside {
                 }
                 Err(error) => return Err(failed(error)),
             }
-        }
+        };
+        Ok(sample)
+    }
+
+    /// The newest sample whole, with the daemon's info; None before the
+    /// first.
+    pub(super) fn glance(&self) -> Option<Glance> {
+        Some(Glance {
+            info: self.info.clone(),
+            sample: self.last.clone()?,
+            recent: self.recent.shared.clone(),
+        })
     }
 
     /// How often the daemon samples (its info's `interval`).
